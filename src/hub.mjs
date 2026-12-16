@@ -15,7 +15,7 @@ import fs from 'node:fs'; import path from 'node:path'; import os from 'node:os'
 import { db, NAMES, LOCKED, STATE_CN, upsertEpisode, getTask, getTasks, setTask, log, episodes, getEpisode, recentLogs, getMeta, setMeta, saveMetric, prevMetric, saveSnapshot } from './db.mjs';
 import { collectors } from './metrics.mjs';
 import { boardSync, syncScheduledSales } from './board.mjs';
-import { latestDailyDay, eveningCheckDue, linkCheckDue } from './schedules.mjs';
+import { latestDailyDay, eveningCheckDue, linkCheckDue, sampleDue } from './schedules.mjs';
 import { watchSchedule, watchScheduleFile } from './schedule-runtime.mjs';
 const board = (o) => boardSync(o).then((r) => { if (r) console.log('看板已同步：' + JSON.stringify(r)); return r; }).catch((e) => { console.error('看板同步出错：' + e.message); });
 import { config, notify } from './feishu.mjs';
@@ -554,10 +554,9 @@ async function daemon() {
         if (!left.length && !getMeta(`done:${ep.id}`)) { setMeta(`done:${ep.id}`, 1); await notify(`🎉 ${ep.name}\n全部平台已发布\n${table(ep.id)}`); }
       }
     }
-    // 新发的一期头三天加密采样（每 6 小时一次），之后回到每天一次
+    // 新发的一期头三天加密采样（按 sampleHours 间隔），之后回到每天一次
     for (const ep of episodes()) {
-      const pub = Date.parse(ep.schedule || ep.created_at); if (!(Date.now() > pub + 30 * MIN && Date.now() < pub + 72 * 3600e3)) continue;
-      if (!getTasks(ep.id).some(t => t.state === 'published') || !every(`sample:${ep.id}`, (config.sampleHours || 6) * 60 * MIN)) continue;
+      if (!sampleDue(ep, getTasks(ep.id), Date.now()) || !every(`sample:${ep.id}`, (config.sampleHours || 6) * 60 * MIN)) continue;
       await collectMetrics(ep).catch((e) => console.error('加密采样出错：' + e.message));
     }
     // 登录保活：定期打开一下后台首页（视频号的扫码登录过期快），掉线就提醒，并记下每次保持了多久

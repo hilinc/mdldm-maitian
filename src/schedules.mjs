@@ -1,4 +1,5 @@
 const MIN = 60000, DAY = 1440 * MIN, SHANGHAI = 480 * MIN;
+const SAMPLE_LEAD = 30 * MIN, SAMPLE_WINDOW = 72 * 60 * MIN;
 const jobs = ['sales', 'daemon'];
 const waiting = new Set();
 
@@ -60,6 +61,35 @@ export function eveningCheckDue(publish, now, nextSweep) {
 export function linkCheckDue(schedule, created, previous, now) {
   const anchor = schedule || created, eligible = schedule ? schedule + 5 * MIN : created;
   return now >= eligible && now < created + 14 * DAY && (now < anchor + DAY || !(previous >= eligible));
+}
+
+export function parsePublishedAt(raw) {
+  if (!raw) return NaN;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : NaN;
+  const x = String(raw).trim().replace(' ', 'T');
+  if (!x) return NaN;
+  if (/[zZ]$|[+-]\d\d:?\d\d$/.test(x)) return Date.parse(x);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(x)) return Date.parse(x + 'T00:00:00+08:00');
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(x)) return Date.parse(x + ':00+08:00');
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(x)) return Date.parse(x + '+08:00');
+  return Date.parse(x);
+}
+
+// Start the 72h sampling window from any already-published platform so an
+// earlier release is not blocked by a later episode schedule.
+export function sampleDue(ep, tasks, now = Date.now()) {
+  const published = (tasks || []).filter(t => t && t.state === 'published');
+  if (!published.length) return false;
+  const fallback = parsePublishedAt(ep?.schedule || ep?.created_at);
+  const anchors = [];
+  for (const t of published) {
+    const pub = parsePublishedAt(t.published_at);
+    if (Number.isFinite(pub)) { anchors.push(pub); continue; }
+    const upd = parsePublishedAt(t.updated_at);
+    if (Number.isFinite(upd) && (!Number.isFinite(fallback) || upd < fallback)) anchors.push(upd);
+    else if (Number.isFinite(fallback)) anchors.push(fallback);
+  }
+  return anchors.some(pub => now > pub + SAMPLE_LEAD && now < pub + SAMPLE_WINDOW);
 }
 
 export function notifyScheduleChange() {

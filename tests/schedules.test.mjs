@@ -11,7 +11,7 @@ process.env.MAITIAN_DB = path.join(dir, 'data.db');
 fs.writeFileSync(process.env.MAITIAN_CONFIG, '{}');
 const { config } = await import('../src/feishu.mjs');
 const { db, setMeta } = await import('../src/db.mjs');
-const { normalizeSchedules, nextSlot, latestDailyDay, eveningCheckDue, linkCheckDue, notifyScheduleChange } = await import('../src/schedules.mjs');
+const { normalizeSchedules, nextSlot, latestDailyDay, eveningCheckDue, linkCheckDue, sampleDue, notifyScheduleChange } = await import('../src/schedules.mjs');
 const { watchScheduleFile, scheduleDeadline, runIfDue, watchSchedule } = await import('../src/schedule-runtime.mjs');
 const at = (day, time) => Date.parse('2026-11-' + day + 'T' + time + ':00+08:00');
 const daily = (...times) => ({ mode: 'daily', times });
@@ -66,6 +66,37 @@ test('a once-daily sweep just before link eligibility can retrieve it the next d
   assert.equal(linkCheckDue(schedule, created, 0, next), true);
   assert.equal(linkCheckDue(schedule, created, next, at(26, '10:00')), false);
   assert.equal(linkCheckDue(at(5, '08:00'), at(3, '08:00'), 0, next), false);
+});
+
+test('early-published platforms enter the 72h sampling window even before a later episode schedule', () => {
+  const ep = { schedule: '2026-11-24T21:30:00+08:00', created_at: '2026-11-24T02:00:00+08:00' };
+  assert.equal(sampleDue(ep, [{ state: 'scheduled' }], at(24, '22:30')), false);
+  const earlyTasks = [
+    { state: 'published', published_at: '2026-11-24 13:08:32', updated_at: '2026-11-24T06:50:00Z' },
+    { state: 'scheduled', published_at: null, updated_at: '2026-11-24T06:14:00Z' },
+  ];
+  assert.equal(sampleDue(ep, earlyTasks, at(24, '13:30')), false);
+  assert.equal(sampleDue(ep, earlyTasks, at(24, '13:40')), true);
+  assert.equal(sampleDue(ep, earlyTasks, at(24, '18:00')), true);
+
+  // Direct publish without published_at uses updated_at when earlier than schedule.
+  const directEarly = [{ state: 'published', published_at: null, updated_at: '2026-11-24T03:07:00+08:00' }];
+  assert.equal(sampleDue(ep, directEarly, at(24, '03:30')), false);
+  assert.equal(sampleDue(ep, directEarly, at(24, '04:00')), true);
+  assert.equal(sampleDue(ep, directEarly, at(24, '21:45')), true);
+
+  // Later platform extends the 72h window to cover its own first 72 hours.
+  const staggered = [
+    { state: 'published', published_at: '2026-11-24 13:00:00' },
+    { state: 'published', published_at: '2026-11-24 21:30:00' },
+  ];
+  assert.equal(sampleDue(ep, staggered, at(27, '14:00')), true);
+  assert.equal(sampleDue(ep, staggered, at(27, '21:35')), false);
+
+  // Marking an old episode without published_at later does not re-open sampling.
+  const oldEp = { schedule: '2026-11-01T09:00:00+08:00', created_at: '2026-11-01T08:00:00+08:00' };
+  const remarked = [{ state: 'published', published_at: null, updated_at: '2026-11-24T10:00:00+08:00' }];
+  assert.equal(sampleDue(oldEp, remarked, at(24, '12:00')), false);
 });
 
 test('an atomic external config save wakes a sleeping schedule in the daemon process', async t => {
