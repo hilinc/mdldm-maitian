@@ -83,7 +83,7 @@ test('知乎：标题、正文、话题和封面优先级', () => {
   assert.equal(ok.pj.platforms.zhihu.body, body);
   assert.deepEqual(ok.pj.platforms.zhihu.topics, Array.from({ length: 10 }, (_, i) => `话题${i + 1}`));
   assert.deepEqual(ok.pj.platforms.zhihu.covers, ['16x9', '4x3', '3x4']);
-  assert.deepEqual(ok.pj.platforms.kuaishou.covers, ['4x3', '3x4']);
+  assert.deepEqual(ok.pj.platforms.kuaishou.covers, ['3x4']);
   assert.equal(ok.pj.platforms.kuaishou.title, '快手标题');
 
   const noWide = run(md(`${body}\n#一个话题`), ['cover-4x3.png', 'cover-3x4.png']);
