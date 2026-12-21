@@ -1,29 +1,35 @@
 // 发布前查重、填写后回读、自动提交。每个函数都失败即停，不硬来。
 import { evaluate, withTab, sleep, click } from './driver.mjs';
+import { xReady, xCheck } from './x-compat.mjs';
+import { findX } from './x-lookup.mjs';
 import { SITE } from './site.mjs';
 
 const firstLine = (t) => t.split('\n')[0].trim();
 
 // X：定时列表和个人主页里有没有这条
 export async function xExisting(text) {
-  const first = firstLine(text);
-  const scheduled = await withTab('https://x.com/compose/post/unsent/scheduled', async (id) => {
-    let t = '';
-    for (let i = 0; i < 10 && !t; i++) { await sleep(3000); t = await evaluate(id, `(document.querySelector('[role=dialog]')||{innerText:''}).innerText`); }
-    return { has: t.includes(first), when: (t.match(/Will send on[^\n]*/) || [''])[0] };
-  }, { wait: 2000 });
-  if (scheduled.has) return { state: 'scheduled', detail: scheduled.when };
-  const posted = await withTab('https://x.com/home', async (id) => {
-    const me = await evaluate(id, `(document.querySelector('a[data-testid=AppTabBar_Profile_Link]')||{}).href||''`);
-    if (!me) return null;
-    await evaluate(id, `(location.href=${JSON.stringify(me)},1)`); await sleep(8000);
-    return evaluate(id, `(()=>{const a=[...document.querySelectorAll('article')].find(a=>((a.querySelector('[data-testid=tweetText]')||{}).innerText||'').trim().startsWith(${JSON.stringify(first)}));if(!a)return null;const t=a.querySelector('time');return t&&t.parentElement.href})()`);
-  });
-  return posted ? { state: 'published', detail: posted, url: posted } : null;
+  const found = await withTab('https://x.com/home', id => findX(id, text, { evaluate, sleep }));
+  if (!found) return null;
+  return found.status === '定时' ? { state: 'scheduled', detail: found.time } : { state: 'published', url: found.url, detail: found.url };
 }
 
 // X：视频处理完后核对文案和定时，点一次 Schedule，再去定时列表确认
 export async function xSubmit(tabId, text, scheduleIso) {
+  if (await evaluate(tabId, xReady)) {
+    const check = xCheck(text, scheduleIso);
+    for (let i = 0; i < 180; i++) {
+      const result = await evaluate(tabId, check);
+      if (result.reason) return { ok: false, reason: result.reason };
+      if (result.ok) {
+        // 同一次页面执行内重新核对目标、文案、附件和时间，只点击一次。
+        const clicked = await evaluate(tabId, xCheck(text, scheduleIso, true));
+        if (!clicked.ok) return { ok: false, reason: clicked.reason || 'X 提交按钮状态已变化' };
+        return confirmX(text);
+      }
+      await sleep(10000);
+    }
+    return { ok: false, reason: 'X 视频处理超过 30 分钟，未提交' };
+  }
   const BOX = `document.querySelector('[data-testid=tweetTextarea_0]')`, BTN = `document.querySelector('[data-testid=tweetButton]')`;
   for (let i = 0; i < 180; i++) {   // 最多等 30 分钟（视频处理）
     const s = await evaluate(tabId, `(()=>{const b=${BTN};return {box:!!${BOX},dlg:/compose\\/post/.test(location.href),ok:!!b&&b.getAttribute('aria-disabled')!=='true'&&!b.disabled}})()`).catch(() => null);
@@ -44,8 +50,14 @@ export async function xSubmit(tabId, text, scheduleIso) {
     if (label !== 'Schedule') return { ok: false, reason: `X 按钮是「${label}」不是 Schedule，没点` };
   }
   await evaluate(tabId, `${BTN}.click()`);
+  return confirmX(text);
+}
+
+async function confirmX(text) {
   await sleep(6000);
-  const after = await xExisting(text);
+  let after;
+  try { after = await xExisting(text); }
+  catch (e) { return { ok: false, reason: `X 已点击提交，回查失败：${e.message}，请人工核对，不要重复提交` }; }
   if (after) return { ok: true, ...after };
   return { ok: false, reason: 'X 点了提交，但定时列表和主页里都没找到这条，请人工看一眼（不要再点第二次）' };
 }

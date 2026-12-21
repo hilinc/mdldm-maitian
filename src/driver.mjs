@@ -1,6 +1,7 @@
 // 驱动选择：direct = 中控直连专用 Chrome（默认）；plugin = 通过插件面板的开发桥
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { compatibleX } from './x-compat.mjs';
 import { config } from './feishu.mjs';
 import * as bridge from './bridge.mjs';
 import { pluginDir, pluginInfo } from './plugin.mjs';
@@ -15,6 +16,9 @@ async function load() {
   const dir = pluginDir();
   const pub = await import(pathToFileURL(path.join(dir, 'lib/publish.js')).href);
   const cdp = await import(pathToFileURL(path.join(dir, 'lib/cdp.js')).href);
+  const plugin = pluginInfo();
+  if (plugin.source === 'store' && plugin.version === '0.7.1' && pub.ADAPTERS.x)
+    pub.ADAPTERS.x = compatibleX(pub.ADAPTERS.x, cdp);
   return (lib = { shim, pub, cdp });
 }
 
