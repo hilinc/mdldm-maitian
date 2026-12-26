@@ -26,6 +26,7 @@ export const launchChrome = (options) => current().launchChrome(options);
 export const adoptTargets = (re) => current().adoptTargets(re);
 export function closeConnection() { for (const c of connections.values()) c.closeConnection(); connections.clear(); }
 
+const FOREGROUND = ['run', 'submit'].includes(process.argv[2]);
 export const chrome = {
   runtime: { id: 'publish-hub' },
   scripting: { executeScript: async () => { throw new Error('专用 Chrome 里不支持 scripting'); } },
@@ -123,7 +124,8 @@ const chrome = {
   tabs: {
     async create({ url, active = false }) {
       await connect();
-      const { targetId } = await raw('Target.createTarget', { url: url || 'about:blank', background: !active });
+      // 发布时（hub run / submit）新开的页面一律放到前台，麦当能实时看到进度，也避免选中的页面被挂成后台白屏
+      const { targetId } = await raw('Target.createTarget', { url: url || 'about:blank', background: !(active || FOREGROUND) });
       const id = nextTab++; tabs.set(id, { targetId }); byTarget.set(targetId, id); owners.set(id, api);
       return { id, url, windowId: 1 };
     },

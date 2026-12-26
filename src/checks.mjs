@@ -38,7 +38,7 @@ export async function xSubmit(tabId, text, scheduleIso) {
     if (i === 179) return { ok: false, reason: 'X 视频处理超过 30 分钟，按钮一直不可点' };
     await sleep(10000);
   }
-  const got = await evaluate(tabId, `${BOX}.innerText`);
+  const got = await evaluate(tabId, `(()=>{const b=${BOX};return b.value!=null?b.value:b.innerText})()`);
   if (got.replace(/\s+/g, '') !== text.replace(/\s+/g, '')) return { ok: false, reason: 'X 发帖框里的文案和 publish.json 不一致' };
   if (scheduleIso) {
     const d = new Date(scheduleIso), tz = { timeZone: 'Asia/Shanghai' };
@@ -47,7 +47,7 @@ export async function xSubmit(tabId, text, scheduleIso) {
     const sched = await evaluate(tabId, `(document.body.innerText.match(/Will send on[^\\n]*/)||[''])[0]`);
     if (!sched.includes(day) || !sched.includes(hm)) return { ok: false, reason: `X 定时不对：页面是「${sched || '没设'}」，应该是 ${day} ${hm}` };
     const label = await evaluate(tabId, `${BTN}.innerText.trim()`);
-    if (label !== 'Schedule') return { ok: false, reason: `X 按钮是「${label}」不是 Schedule，没点` };
+    if (!/(^|\s)Schedule$/.test(label)) return { ok: false, reason: `X 按钮是「${label}」不是 Schedule，没点` };
   }
   await evaluate(tabId, `${BTN}.click()`);
   return confirmX(text);
@@ -92,7 +92,12 @@ export async function ytSubmit(tabId, title, scheduleIso) {
   }
   const btn = await evaluate(tabId, `(()=>{const b=${D}.querySelector('#done-button');return b?b.innerText.trim()+'|'+(b.hasAttribute('disabled')||b.getAttribute('aria-disabled')==='true'):''})()`);
   const want = scheduleIso ? '预定' : '发布';
-  if (btn !== `${want}|false`) return { ok: false, reason: `YouTube 提交按钮状态是「${btn}」，不是可点的「${want}」，没点` };
+  if (btn !== `${want}|false`) {
+    // 第 48 期：按钮是「保存」但视频其实已经公开了。先看 Studio 列表，确实已公开 / 已定时就记下来，不算失败
+    const rows = await ytRows(title).catch(() => null);
+    if (rows && rows.length === 1 && /已安排|定时|首播|公开/.test(rows[0]) && !/草稿|待处理|不公开|私享/.test(rows[0])) return { ok: true, state: /已安排|定时|首播/.test(rows[0]) && scheduleIso ? 'scheduled' : 'published', detail: `${rows[0].replace(/ https:\S+/, '')}（提交按钮是「${btn}」，Studio 列表核对）`, url: (rows[0].match(/https:\S+/) || [])[0] };
+    return { ok: false, reason: `YouTube 提交按钮状态是「${btn}」，不是可点的「${want}」，没点；Studio 里是「${rows ? rows.join(' / ') : '没读到'}」` };
+  }
   await evaluate(tabId, `${D}.querySelector('#done-button').click()`);
   await sleep(8000);
   const text = await evaluate(tabId, `document.body.innerText`).catch(() => '');

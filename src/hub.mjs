@@ -156,7 +156,7 @@ async function run() {
   if (await drv.busy()) throw new Error('插件里还有一轮在跑，等它结束或先停掉');
 
   // 防重 2：同一期同一时间只有一个进程能上传（daemon、手工 hub run、网页拉起的 hub run）
-  let lockLost = null;
+  let lockLost = null, loggedOut = [];
   const held = holdPublishLock(ep.id, { onLost(e) { lockLost = e; } });
   try {
   // 防重 3：平台上已经有了的不再跑。查重失败则停住，不当成没有重复。
@@ -182,13 +182,19 @@ async function run() {
 
   for (const id of todo) setTask(ep.id, id, 'pending', '');
   // 开跑前先查登录（2026-11-15 视频号到开跑才发现掉线，扫码耽误十几分钟）：掉线的立刻发飞书，其他平台照跑，扫完码本轮末尾自动补跑
-  let loggedOut = [];
   try {
     await drv.ensure();
     const lr = await drv.checkLogin(todo.filter(i => i !== 'zsz'));
+    // 登录着但认不出发布页（网页改版）：记异常、不进这一轮，也不让麦当去扫码
+    const changed = todo.filter(i => i !== 'zsz' && lr[i] && !lr[i].ok && lr[i].changed);
+    for (const id of changed) setTask(ep.id, id, 'failed', lr[id].reason);
+    if (changed.length) { todo = todo.filter(i => !changed.includes(i)); await notify(`❌ ${ep.name}\n${changed.map(i => `${NAMES[i]}：${lr[i].reason}`).join('\n')}\n适配器要更新，这一期先手动发${helpTip()}`); }
     loggedOut = todo.filter(i => i !== 'zsz' && lr[i] && !lr[i].ok);
     if (loggedOut.length) await notify(`🔑 ${ep.name}\n这些平台没登录：${loggedOut.map(i => NAMES[i]).join('、')}\n请现在在专用 Chrome 里扫码，其他平台先跑；扫完 20 分钟内会自动补跑\n${loggedOut.map(i => LOGIN_PAGES[i]).join('\n')}`);
   } catch (e) { console.error('开跑前登录检查出错：' + e.message); }
+  // 没登录的平台不进这一轮的批次：不再白等 60 秒上传页，也不拖后面的平台（2026-12-22 第 48 期）
+  for (const id of loggedOut) setTask(ep.id, id, 'not_logged_in', '开跑前检查没登录，扫码后自动补跑');
+  todo = todo.filter(i => !loggedOut.includes(i));
   await notify(`🚀 开始发布：${ep.name}\n定时：${pj.schedule ? pj.schedule.replace('T', ' ').slice(0, 16) : '立即'}\n本轮：${todo.map(i => NAMES[i]).join('、')}\n顺序：${BATCHES().map(b => b.filter(i => todo.includes(i)).map(i => NAMES[i]).join('+')).filter(Boolean).join(' → ')}`);
 
   const pending = [];
@@ -206,26 +212,36 @@ async function run() {
     }));
   }
   await Promise.all(pending);
-  // 补跑开跑时没登录的平台：每分钟查一次登录，最多 20 分钟
-  let retry = loggedOut.filter(i => getTask(ep.id, i)?.state === 'not_logged_in');
-  for (let k = 0; retry.length && k < 20; k++) {
-    await drv.sleep(60000);
-    const lr = await drv.checkLogin(retry).catch(() => ({}));
-    const ok = retry.filter(i => lr[i] && lr[i].ok);
-    if (!ok.length) continue;
-    if (lockLost) throw lockLost;
-    held.touch();
-    retry = retry.filter(i => !ok.includes(i));
-    let res; try { res = await runBatch(ep, pj, ok); } catch (e) { for (const id of ok) setTask(ep.id, id, 'failed', e.message); continue; }
-    await Promise.all(ok.filter(id => res[id]).map(id => after(ep, pj, id, res[id]).then(async () => {
-      const t = getTask(ep.id, id);
-      if (['awaiting_user', 'scheduled', 'published'].includes(t.state)) await notify(`${t.state === 'awaiting_user' ? '👉' : '✅'} ${ep.name}\n${NAMES[id]}（扫码后补跑）：${STATE_CN[t.state]}${t.detail ? `，${t.detail}` : ''}${t.url ? `\n${t.url}` : ''}`);
-    })));
-  }
-  if (retry.length) await notify(`⚠️ ${ep.name}\n${retry.map(i => NAMES[i]).join('、')} 20 分钟内还没登录，没补跑；登录后运行 hub run <目录> --only ${retry.join(',')}`);
   await notify(`📋 ${ep.name} 本轮结束\n${table(ep.id)}`);
   await board({ site: false });
   } finally { held.release(); }
+  // 补跑开跑时没登录的平台：先放开发布锁，别的 hub run / submit 可以照常进来；
+  // 每分钟查一次登录，最多 20 分钟，登录上了才重新拿锁补跑（2026-12-22 第 48 期这里占着锁干等了 20 分钟）
+  await retryLoggedOut(ep, pj, loggedOut);
+}
+
+async function retryLoggedOut(ep, pj, loggedOut) {
+  let retry = loggedOut.filter(i => getTask(ep.id, i)?.state === 'not_logged_in');
+  for (let k = 0; retry.length && k < 20; k++) {
+    await drv.sleep(60000);
+    retry = retry.filter(i => getTask(ep.id, i)?.state === 'not_logged_in');   // 别的进程已经补跑过的不再管
+    if (!retry.length) break;
+    const lr = await drv.checkLogin(retry).catch(() => ({}));
+    const ok = retry.filter(i => lr[i] && lr[i].ok);
+    if (!ok.length) continue;
+    let held; try { held = holdPublishLock(ep.id); } catch { continue; }   // 有别的进程在发这一期：下一分钟再试
+    try {
+      if (await drv.busy()) continue;
+      retry = retry.filter(i => !ok.includes(i));
+      let res; try { res = await runBatch(ep, pj, ok); } catch (e) { for (const id of ok) setTask(ep.id, id, 'failed', e.message); continue; }
+      await Promise.all(ok.filter(id => res[id]).map(id => after(ep, pj, id, res[id]).then(async () => {
+        const t = getTask(ep.id, id);
+        if (['awaiting_user', 'scheduled', 'published'].includes(t.state)) await notify(`${t.state === 'awaiting_user' ? '👉' : '✅'} ${ep.name}\n${NAMES[id]}（扫码后补跑）：${STATE_CN[t.state]}${t.detail ? `，${t.detail}` : ''}${t.url ? `\n${t.url}` : ''}`);
+      })));
+      await board({ site: false });
+    } finally { held.release(); }
+  }
+  if (retry.length) await notify(`⚠️ ${ep.name}\n${retry.map(i => NAMES[i]).join('、')} 20 分钟内还没登录，没补跑；登录后运行 hub run <目录> --only ${retry.join(',')}`);
 }
 
 // 取链接、更新状态；写 NAS 的 发布记录.json，回填发布素材 md 头部的「已发布」行
@@ -446,6 +462,27 @@ async function daemon() {
       await drv.sleep(Math.max(0, next - Date.now()));
     }
   }
+  // 国内平台填好、等麦当点发布的 2 小时内，每 5 分钟去作品管理取一次状态，点完很快就能在看板上看到。
+  // 不更频繁：小红书只能低频读页面（2026-12-22 第 48 期点完要等整轮结束甚至一小时才同步）
+  async function watchAwaiting() {
+    for (;;) {
+      await drv.sleep(5 * MIN);
+      try {
+        for (const ep of episodes()) {
+          const ids = getTasks(ep.id).filter(t => t.state === 'awaiting_user' && config.manual.includes(t.platform) && canPublish(t.platform)
+            && Date.now() - Date.parse(t.updated_at) < 2 * 60 * MIN).map(t => t.platform);
+          if (!ids.length) continue;
+          let held; try { held = holdPublishLock(ep.id); } catch { continue; }   // 这一期正在发：不去抢页面
+          try {
+            await sync(ep, ids, true);
+            const done = getTasks(ep.id).filter(t => ids.includes(t.platform) && t.state !== 'awaiting_user');
+            if (done.length) { await notify(`✅ ${ep.name}\n${done.map(t => `${NAMES[t.platform]}：${STATE_CN[t.state]}`).join('、')}`); await board({ site: false }); }
+          } catch (e) { console.error('等你点发布的同步出错：' + e.message); }
+          finally { held.release(); }
+        }
+      } catch (e) { console.error('等你点发布的同步出错：' + e.message); }
+    }
+  }
   // Publication preflight must not depend on the configurable routine cadence.
   async function watchEveningPreflight() {
     for (;;) {
@@ -538,6 +575,7 @@ async function daemon() {
     watchSchedule('daemon', () => true, checkDaemon, e => console.error('守护检查出错：' + e.message)),
     watchPublications(),
     watchEveningPreflight(),
+    watchAwaiting(),
   ]);
 }
 

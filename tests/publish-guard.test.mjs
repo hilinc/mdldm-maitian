@@ -45,7 +45,7 @@ function fixture(t) {
     export async function click() { throw new Error('browser'); }
     export async function adoptTabs() { call('adoptTabs', []); return []; }
     export async function screenshot() { return Buffer.alloc(0); }
-    export async function checkLogin(ids) { call('checkLogin', ids); return Object.fromEntries(ids.map((id) => [id, { ok: true }])); }
+    export async function checkLogin(ids) { call('checkLogin', ids); const login = JSON.parse(process.env.TEST_LOGIN || '{}'); return Object.fromEntries(ids.map((id) => [id, login[id] || { ok: true }])); }
     export async function links() { return {}; }
     export async function openForLogin() {}
     export async function runBatch(project, batch) {
@@ -213,4 +213,20 @@ test('instagram duplicate check does not treat a scheduled-page error as no dupl
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /THREW scheduled down/);
   assert.equal(result.stdout.includes('profile opened'), false);
+});
+
+test('logged-out and redesigned platforms stay out of the batches and the lock is released for the retry', async (t) => {
+  const f = fixture(t);
+  const dir = project(f, { bilibili: { title: 'b' }, x: { text: 'hello' }, youtube: { title: 'yt' } });
+  const login = JSON.stringify({ bilibili: { ok: false, reason: 'B站没有登录' }, x: { ok: false, changed: true, reason: '认不出发布控件，可能是网页改版了' } });
+  const run = await f.start(['run', dir], { TEST_LOGIN: login }).done;
+  assert.equal(run.code, 0, run.err + run.out);
+  assert.deepEqual(batchesOf(f), [['youtube']]);
+  const tasks = Object.fromEntries(f.tasks().map((row) => [row.platform, row]));
+  assert.equal(tasks.bilibili.state, 'not_logged_in');
+  assert.equal(tasks.x.state, 'failed');
+  assert.match(tasks.x.detail, /网页改版/);
+  // 开跑前查 1 次，补跑最多再查 20 次，还没登录就提示手动补跑
+  assert.equal(f.calls().filter((c) => c.name === 'checkLogin').length, 21);
+  assert.match(run.out, /20 分钟内还没登录/);
 });
