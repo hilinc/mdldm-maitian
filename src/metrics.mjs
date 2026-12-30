@@ -7,8 +7,8 @@ const J = JSON.stringify;
 // "1.2万" "578.3 萬" "6,017" "5.3K" → 数字
 export function num(s) {
   if (s == null) return null; s = String(s).replace(/,/g, '').trim();
-  const m = s.match(/^([\d.]+)\s*(万|萬|亿|K|M|w)?/i); if (!m) return null;
-  const k = { '万': 1e4, '萬': 1e4, 'w': 1e4, '亿': 1e8, 'k': 1e3, 'm': 1e6 }[(m[2] || '').toLowerCase()] || 1;
+  const m = s.match(/^([\d.]+)\s*(万|萬|亿|億|K|M|w)?/i); if (!m) return null;
+  const k = { '万': 1e4, '萬': 1e4, 'w': 1e4, '亿': 1e8, '億': 1e8, 'k': 1e3, 'm': 1e6 }[(m[2] || '').toLowerCase()] || 1;
   return Math.round(parseFloat(m[1]) * k);
 }
 const idOf = (url, re) => ((url || '').match(re) || [])[1] || '';
@@ -117,6 +117,117 @@ export function zhihuMetricsFromCards(cards) {
   return out;
 }
 
+// X 推文详情页：
+// 1. 视频推文里第一个 [role="group"][aria-label] 往往是播放器（如「视频」/「Embedded video」），不是互动栏。
+// 2. 2026-12 实测 x.com 在简体中文界面下，互动栏的 aria-label 是「9 次观看」或
+//    「400 条回复、4165 转帖、16584 次点赞、2017 次收藏、1945221 次观看」，
+//    新版前端用 [data-engagement-action] 替代了旧版 [data-testid]，浏览量同时挂在同 status 链接上（「9\n浏览」）。
+// 3. 兼容简/繁/英界面以及新旧两套 DOM（[data-engagement-action] 与 [data-testid] + a[href$="/analytics"]）。
+export function readXPostSnapshot(document, statusId = '') {
+  const articles = [...document.querySelectorAll('article')];
+  if (!articles.length) return null;
+  const suffix = statusId ? `/status/${statusId}` : '';
+  const cleanHref = (el) => (el.getAttribute('href') || '').split(/[?#]/)[0];
+  const article = (suffix && articles.find((a) => [...a.querySelectorAll('a[href]')].some((el) => {
+    const h = cleanHref(el);
+    return h.endsWith(suffix) || h.endsWith(`${suffix}/analytics`);
+  }))) || articles[0];
+  if (!article) return null;
+
+  const ACTION_SEL = '[data-engagement-action], [data-testid="reply"], [data-testid="retweet"], [data-testid="unretweet"], [data-testid="like"], [data-testid="unlike"], [data-testid="bookmark"], [data-testid="removeBookmark"]';
+  const METRIC_RE = /(?:views?|likes?|repl(?:y|ies)|bookmarks?|reposts?|retweets?|观看|查看|浏览|觀看|瀏覽|点赞|喜欢|讚|回复|回覆|收藏|书签|書籤|转帖|转推|转发|轉貼|轉推|轉發)/i;
+  const groups = [...article.querySelectorAll('[role="group"][aria-label]')];
+  const metricGroup = groups.find((g) => g.querySelector(ACTION_SEL))
+    || groups.find((g) => METRIC_RE.test(g.getAttribute('aria-label') || ''));
+  const groupLabel = metricGroup ? (metricGroup.getAttribute('aria-label') || '') : '';
+
+  const readBtn = (sel) => {
+    const scope = metricGroup || article;
+    const el = scope.querySelector(sel);
+    if (!el) return '';
+    const btn = (el.matches && el.matches('button,[role="button"]')) ? el : (el.querySelector('button,[role="button"]') || el);
+    return btn.getAttribute('aria-label') || (btn.innerText || btn.textContent || '').trim();
+  };
+  const actions = {
+    comments: readBtn('[data-engagement-action="reply"], [data-testid="reply"]'),
+    shares: readBtn('[data-engagement-action="retweet"], [data-testid="retweet"], [data-testid="unretweet"]'),
+    likes: readBtn('[data-engagement-action="like"], [data-testid="like"], [data-testid="unlike"]'),
+    favorites: readBtn('[data-engagement-action="bookmark"], [data-testid="bookmark"], [data-testid="removeBookmark"]'),
+  };
+
+  let viewsText = '';
+  const analytics = (suffix && article.querySelector(`a[href$="${suffix}/analytics"]`))
+    || article.querySelector('a[href$="/analytics"]');
+  if (analytics) {
+    viewsText = analytics.getAttribute('aria-label') || (analytics.innerText || analytics.textContent || '').trim();
+  }
+  if (!viewsText && suffix) {
+    const viewLink = [...article.querySelectorAll('a[href]')].find((el) => {
+      if (!cleanHref(el).endsWith(suffix)) return false;
+      const t = (el.innerText || el.textContent || '').trim();
+      return /(?:views?|浏览|查看|观看|瀏覽|觀看)/i.test(t);
+    });
+    if (viewLink) viewsText = (viewLink.innerText || viewLink.textContent || '').trim();
+  }
+  if (!viewsText) {
+    const timeEl = article.querySelector('time');
+    const timeLink = timeEl && timeEl.closest && timeEl.closest('a');
+    let cur = timeLink && timeLink.parentElement;
+    for (let i = 0; i < 3 && cur && cur !== article; i++, cur = cur.parentElement) {
+      if (cur.querySelector && cur.querySelector('[data-testid="tweetText"]')) break;
+      const t = (cur.innerText || cur.textContent || '').trim();
+      if (t.length <= 120 && /(?:views?|浏览|查看|观看|瀏覽|觀看)/i.test(t)) {
+        viewsText = t;
+        break;
+      }
+    }
+  }
+
+  if (!groupLabel && !viewsText && !Object.values(actions).some(Boolean)) return null;
+  return { groupLabel, viewsText, actions };
+}
+
+const X_NUM = '(\\d[\\d,.]*(?:\\s*[万萬亿億KM])?)';
+const X_PATTERNS = {
+  views: new RegExp(`${X_NUM}\\s*(?:views?|(?:次)?(?:观看|查看|浏览|觀看|瀏覽))`, 'i'),
+  likes: new RegExp(`${X_NUM}\\s*(?:likes?|(?:次)?(?:点赞|喜欢|赞|喜歡|按讚|讚))`, 'i'),
+  comments: new RegExp(`${X_NUM}\\s*(?:repl(?:y|ies)|(?:条|條|則|次)?(?:回复|回覆))`, 'i'),
+  favorites: new RegExp(`${X_NUM}\\s*(?:bookmarks?|(?:次|个|個)?(?:加入书签|加入書籤|书签|書籤|收藏))`, 'i'),
+  shares: new RegExp(`${X_NUM}\\s*(?:reposts?|retweets?|(?:次)?(?:转帖|转推|转发|轉貼|轉推|轉發))`, 'i'),
+};
+const X_BARE_NUM = /^\d[\d,.]*(?:\s*[万萬亿億KM])?$/i;
+
+export function parseXPostMetrics(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return null;
+  const groupLabel = typeof snapshot.groupLabel === 'string' ? snapshot.groupLabel : '';
+  const viewsText = typeof snapshot.viewsText === 'string' ? snapshot.viewsText : '';
+  const actions = snapshot.actions && typeof snapshot.actions === 'object' ? snapshot.actions : {};
+  const pick = (text, key) => {
+    if (!text) return null;
+    const m = String(text).match(X_PATTERNS[key]);
+    return m ? num(m[1]) : null;
+  };
+  const pickAction = (text, key) => {
+    if (!text) return null;
+    const v = pick(text, key);
+    if (v != null) return v;
+    const s = String(text).trim();
+    return X_BARE_NUM.test(s) ? num(s) : null;
+  };
+  const out = {
+    views: pick(groupLabel, 'views') ?? pick(viewsText, 'views'),
+    likes: pick(groupLabel, 'likes') ?? pickAction(actions.likes, 'likes'),
+    comments: pick(groupLabel, 'comments') ?? pickAction(actions.comments, 'comments'),
+    favorites: pick(groupLabel, 'favorites') ?? pickAction(actions.favorites, 'favorites'),
+    shares: pick(groupLabel, 'shares') ?? pickAction(actions.shares, 'shares'),
+  };
+  if (!Object.values(out).some((v) => v != null)) return null;
+  for (const k of ['likes', 'comments', 'favorites', 'shares']) {
+    if (out[k] == null) out[k] = 0;
+  }
+  return out;
+}
+
 export const collectors = {
   async bilibili({ url, p }) {
     const bvid = idOf(url, /video\/(BV\w+)/);
@@ -190,11 +301,21 @@ export const collectors = {
   // X：视频帖 + 它引用的长文帖子一起算（长文链接记在任务备注里「长文 https://x.com/…/status/…」）
   async x({ url, detail }) {
     const one = async (u) => {
-      if (!/status\/\d+/.test(u || '')) return null;
-      const label = await withTab(u, (t) => evaluate(t, `(()=>{const a=document.querySelector('article');const g=a&&a.querySelector('[role=group][aria-label]');return g?g.getAttribute('aria-label'):null})()`), { wait: 10000 });
-      if (!label) return null;
-      const g = (k) => num((label.match(new RegExp('([\\d,.]+[KM]?)\\s+' + k, 'i')) || [])[1]) ?? 0;
-      return { views: g('views?'), likes: g('likes?'), comments: g('repl(?:y|ies)'), favorites: g('bookmarks?'), shares: g('reposts?') };
+      const id = idOf(u, /status\/(\d+)/);
+      if (!id) return null;
+      const expr = `(${readXPostSnapshot.toString()})(document, ${J(id)})`;
+      const snap = await withTab(u, async (t) => {
+        let fallback = null;
+        for (let i = 0; i < 8; i++) {
+          const r = await evaluate(t, expr).catch(() => null);
+          const m = parseXPostMetrics(r);
+          if (m && m.views != null) return r;
+          if (m) fallback = r;
+          await sleep(1500);
+        }
+        return fallback;
+      }, { wait: 3000 });
+      return parseXPostMetrics(snap);
     };
     const v = await one(url);
     const art = ((detail || '').match(/长文\s*(https:\/\/x\.com\/[^\s（）()]+?\/status\/\d+)/) || [])[1];
@@ -202,7 +323,7 @@ export const collectors = {
     await sleep(2000);
     const a = await one(art);
     if (!v && !a) return null;
-    const sum = (k) => (v?.[k] ?? 0) + (a?.[k] ?? 0);
+    const sum = (k) => (v?.[k] == null && a?.[k] == null) ? null : (v?.[k] ?? 0) + (a?.[k] ?? 0);
     return { views: sum('views'), likes: sum('likes'), comments: sum('comments'), favorites: sum('favorites'), shares: sum('shares'),
       extra: { 视频帖播放: v?.views ?? null, 长文播放: a?.views ?? null } };
   },

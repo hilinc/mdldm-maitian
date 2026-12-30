@@ -11,6 +11,7 @@ import { review } from './review.mjs';
 import { accessEmail } from './access.mjs';
 import { readArchiveNotes, saveArchiveNotes } from './archive-notes.mjs';
 import { initLogin, sessionOk, handleLogin } from './login.mjs';
+import { COMMENT_KEY } from './comment-key.mjs';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url)), ROOT = path.resolve(DIR, '..');
 let W = config.web || { port: 8787, key: '' };
@@ -281,6 +282,7 @@ async function handle(req, res) {
       return send(res, status, { error: status === 500 ? '无法读取或保存档案' : err.message });
     }
   }
+  if (u.pathname === '/api/comments') { const K = await import('./comments.mjs'); return send(res, 200, K.commentsView()); }
   if (u.pathname === '/api/episode') { const ep = getEpisode(u.searchParams.get('id')); return ep ? send(res, 200, episodeView(ep, true)) : send(res, 404, { error: '没有这一期' }); }
   if (u.pathname === '/cover' || u.pathname === '/shot') {
     const ep = getEpisode(u.searchParams.get('id')); if (!ep) return send(res, 404, '');
@@ -375,20 +377,50 @@ async function handle(req, res) {
     });
     return;
   }
+  if (u.pathname === '/api/comment-status') { const keys = String(u.searchParams.get('keys') || '').split(',').filter(k => COMMENT_KEY.test(k)).slice(0, 20); const { commentStatus } = await import('./comment-open.mjs'); return send(res, 200, commentStatus(keys)); }
+  // 回复设置 + 推荐回复（现拟一条 / 按新设置全部重拟）
+  if (u.pathname === '/api/comment-reply-settings') {
+    const K = await import('./comments.mjs');
+    if (req.method !== 'POST') return send(res, 200, K.replySettings());
+    const a = await readJson(req); try { return send(res, 200, K.saveReplySettings(a, saveConfig)); } catch (e) { return send(res, 500, { error: '写配置失败：' + e.message }); }
+  }
+  if (u.pathname === '/api/comment-drafts' && req.method === 'POST') {
+    const a = await readJson(req); if (!COMMENT_KEY.test(String(a.key || ''))) return send(res, 400, { error: '评论编号格式不对' });
+    const K = await import('./comments.mjs'); const [p, ...rest] = a.key.split(':');
+    try { return send(res, 200, { drafts: await K.makeDrafts(p, rest.join(':')) }); } catch (e) { return send(res, 200, { drafts: [], error: e.message }); }
+  }
+  if (u.pathname === '/api/comment-drafts/regen') {
+    if (req.method === 'POST' && !draftRegen.running) {
+      Object.assign(draftRegen, { running: true, done: false, n: 0, error: '', at: Date.now() });
+      import('./comments.mjs').then(K => K.regenDrafts()).then(n => Object.assign(draftRegen, { n }), e => Object.assign(draftRegen, { error: String(e.message || e).slice(0, 120) })).finally(() => Object.assign(draftRegen, { running: false, done: true }));
+    }
+    return send(res, 200, draftRegen);
+  }
+  // 评论直达：在本进程里直接开后台页面并定位（不排队、不另起进程），结果随响应返回
+  if (u.pathname === '/api/comment-open' && req.method === 'POST') {
+    let body = ''; req.on('data', d => body += d); req.on('end', async () => {
+      let a; try { a = JSON.parse(body); } catch { return send(res, 400, { error: '请求格式不对' }); }
+      if (!COMMENT_KEY.test(String(a.key || ''))) return send(res, 400, { error: '评论编号格式不对' });
+      try { const { openComment } = await import('./comment-open.mjs'); send(res, 200, await openComment(a.key, { reply: !!a.reply, draft: typeof a.draft === 'string' ? a.draft : null })); }
+      catch (e) { send(res, 200, { error: e.message, message: e.message }); }
+    });
+    return;
+  }
   if (u.pathname === '/api/action' && req.method === 'POST') {
     let body = ''; req.on('data', d => body += d); req.on('end', () => {
       let a; try { a = JSON.parse(body); } catch { return send(res, 400, { error: '请求格式不对' }); }
       const map = { sync: ['sync', a.id], metrics: a.id ? ['metrics', a.id] : ['metrics'],
         doctor: ['doctor', ...(a.platform && PLATFORMS.includes(a.platform) ? ['--only', a.platform, '--quiet'] : ['--notify'])],
-        board: ['board'], followers: ['followers'],
+        board: ['board'], followers: ['followers'], comments: ['comments'],
+        commentOpen: COMMENT_KEY.test(String(a.key || '')) ? ['comment-open', a.key, ...(a.reply ? ['--reply'] : [])] : undefined,
         login: ['login', ...(a.platform && PLATFORMS.includes(a.platform) ? ['--only', a.platform] : [])],
         mark: ['mark', a.id, a.platform, a.state, a.note || '在麦田里标记', ...(a.url ? ['--url', a.url] : [])] };
       const argv = map[a.type];
       if (!argv || argv.some(x => x === undefined || x === null || x === '')) return send(res, 400, { error: '不支持的操作' });
       if (a.type === 'mark' && (a.state !== 'published' || !getEpisode(a.id) || !NAMES[a.platform])) return send(res, 400, { error: '状态不对' });
       // 登录不受「同一时间只跑一个」限制：掉线时正体检着也要能马上打开登录页
-      if (actions.some(x => !x.done && x.type !== 'mark') && !['mark', 'login'].includes(a.type)) return send(res, 409, { error: '上一个操作还在跑，等它结束' });
-      const rec = { type: a.type, platform: a.platform && PLATFORMS.includes(a.platform) ? a.platform : '', label: { sync: '取链接', metrics: '采流量', doctor: '体检', board: `同步${SITE ? SITE.name : '知识站'}数据`, followers: '采粉丝', mark: '标记状态', login: '打开登录页', retry: '重跑平台' }[a.type] + (a.platform ? ` · ${NAMES[a.platform] || a.platform}` : ''), startedAt: new Date().toISOString(), done: false, ok: null, tail: '' };
+      if (actions.some(x => !x.done && x.type !== 'mark') && !['mark', 'login', 'commentOpen'].includes(a.type)) return send(res, 409, { error: '上一个操作还在跑，等它结束' });
+      const rec = { type: a.type, platform: a.platform && PLATFORMS.includes(a.platform) ? a.platform : '', label: { sync: '取链接', metrics: '采流量', doctor: '体检', board: `同步${SITE ? SITE.name : '知识站'}数据`, followers: '采粉丝', comments: '采评论', mark: '标记状态', login: '打开登录页', commentOpen: '打开评论', retry: '重跑平台' }[a.type] + (a.platform ? ` · ${NAMES[a.platform] || a.platform}` : ''), startedAt: new Date().toISOString(), done: false, ok: null, tail: '' };
       actions.push(rec);
       const ch = spawn(process.execPath, [path.join(DIR, 'hub.mjs'), ...argv], { cwd: ROOT, env: { ...process.env, HUB_NO_WEB: '1' } });
       const on = (d) => { rec.tail = (rec.tail + d).slice(-600); }; ch.stdout.on('data', on); ch.stderr.on('data', on);
@@ -400,6 +432,7 @@ async function handle(req, res) {
   send(res, 404, { error: 'not found' });
 }
 // 默认只绑本机回环。web.host 写成 0.0.0.0（或某一块网卡）才对局域网开放；远程走隧道。
+const draftRegen = { running: false, done: false, n: 0, error: '', at: 0 };
 export function webListenPlan(web = {}) {
   const host = typeof web?.host === 'string' ? web.host.trim() : '';
   const loopback = !host || host === '127.0.0.1' || host === 'localhost' || host === '::1';

@@ -62,6 +62,102 @@ async function confirmX(text) {
   return { ok: false, reason: 'X 点了提交，但定时列表和主页里都没找到这条，请人工看一眼（不要再点第二次）' };
 }
 
+const YT_MONTHS = {
+  jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+  may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
+};
+const YT_STATUS_RE = /不公开|已安排|定时|排定时间|排程|首播|公开|私享|草稿|待处理|处理中|\b(?:Scheduled|Premieres?|Public|Unlisted|Private|Draft|Pending|Processing|Uploading|Checking)\b/gi;
+const YT_STATUS_MAP = {
+  不公开: '不公开', unlisted: '不公开',
+  已安排: '已安排', scheduled: '已安排',
+  定时: '定时', 排定时间: '已安排', 排程: '已安排',
+  首播: '首播', premiere: '首播', premieres: '首播',
+  公开: '公开', public: '公开',
+  私享: '私享', private: '私享',
+  草稿: '草稿', draft: '草稿',
+  待处理: '待处理', 处理中: '待处理', pending: '待处理', processing: '待处理', uploading: '待处理', checking: '待处理',
+};
+
+function validYmd(y, m, d) {
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d ? { y, m, d } : null;
+}
+
+export function parseYtDate(s) {
+  const t = String(s || '').replace(/[\u00a0\u202f]/g, ' ').trim();
+  let m = t.match(/(\d{4})年(\d{1,2})月(\d{1,2})日/);
+  if (m) return validYmd(+m[1], +m[2], +m[3]);
+  m = t.match(/\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b/);
+  if (m) return validYmd(+m[1], +m[2], +m[3]);
+  m = t.match(/\b([A-Za-z]{3,9})\.?\s+(\d{1,2}),\s*(\d{4})\b/);
+  if (m && YT_MONTHS[m[1].toLowerCase()]) return validYmd(+m[3], YT_MONTHS[m[1].toLowerCase()], +m[2]);
+  m = t.match(/\b(\d{1,2})\s+([A-Za-z]{3,9})\.?,?\s+(\d{4})\b/);
+  if (m && YT_MONTHS[m[2].toLowerCase()]) return validYmd(+m[3], YT_MONTHS[m[2].toLowerCase()], +m[1]);
+  return null;
+}
+
+export function parseYtTime(s) {
+  const t = String(s || '').replace(/[\u00a0\u202f]/g, ' ').trim();
+  let m = t.match(/\b(\d{1,2}):(\d{2})\s*([AP]M)\b/i);
+  if (m) {
+    let h = +m[1]; const min = +m[2]; const ap = m[3].toUpperCase();
+    if (h < 1 || h > 12 || min > 59) return null;
+    if (ap === 'AM') h = h === 12 ? 0 : h;
+    else h = h === 12 ? 12 : h + 12;
+    return { h, min };
+  }
+  m = t.match(/(上午|下午)\s*(\d{1,2}):(\d{2})/);
+  if (m) {
+    let h = +m[2]; const min = +m[3];
+    if (h < 0 || h > 12 || min > 59) return null;
+    if (m[1] === '上午') h = h === 12 ? 0 : h;
+    else h = h === 12 ? 12 : h + 12;
+    return { h, min };
+  }
+  m = t.match(/\b(\d{1,2}):(\d{2})\b/);
+  if (m) {
+    const h = +m[1], min = +m[2];
+    if (h > 23 || min > 59) return null;
+    return { h, min };
+  }
+  return null;
+}
+
+export function ytScheduleMatches(dateStr, timeStr, scheduleIso) {
+  const pd = parseYtDate(dateStr), pt = parseYtTime(timeStr);
+  if (!pd || !pt) return false;
+  const ts = Date.parse(scheduleIso);
+  if (!Number.isFinite(ts)) return false;
+  const d = new Date(ts + 8 * 3600e3);
+  return pd.y === d.getUTCFullYear() && pd.m === d.getUTCMonth() + 1 && pd.d === d.getUTCDate()
+    && pt.h === d.getUTCHours() && pt.min === d.getUTCMinutes();
+}
+
+export function ytDoneButtonReady(label, disabled, scheduleIso) {
+  if (disabled) return false;
+  const text = String(label || '').trim();
+  return (scheduleIso ? /^(?:预定|排定时间|排程|Schedule)$/i : /^(?:发布|發佈|Publish)$/i).test(text);
+}
+
+export function parseYtRow(row, title = '') {
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const visDate = norm([row.vis, row.date].filter(Boolean).join(' '));
+  let body = norm(row.text);
+  if (title && body.includes(title)) body = body.replace(title, ' ');
+  const pickStatuses = (src) => [...new Set((src.match(YT_STATUS_RE) || []).map((w) => YT_STATUS_MAP[w.toLowerCase()] || YT_STATUS_MAP[w]).filter(Boolean))];
+  let statuses = visDate ? pickStatuses(visDate) : [];
+  if (!statuses.length) statuses = pickStatuses(body);
+  else {
+    // 兼容待处理 / 处理中 / 首播落在可见性列以外的情况
+    for (const s of pickStatuses(body)) if ((s === '待处理' || s === '首播') && !statuses.includes(s)) statuses.push(s);
+  }
+  const pd = parseYtDate(row.date || '') || parseYtDate(body);
+  const d = pd ? `${pd.y}年${pd.m}月${pd.d}日` : '';
+  const idMatch = String(row.href || '').match(/\/video\/([^/?#]+)/);
+  return (statuses.join('/') || '状态未知') + (d ? ' ' + d : '') + (idMatch ? ' https://youtu.be/' + idMatch[1] : '');
+}
+
 // YouTube：Studio 列表里同标题的行
 export async function ytRows(title) {
   return withTab('https://studio.youtube.com/', async (id) => {
@@ -70,12 +166,13 @@ export async function ytRows(title) {
     await evaluate(id, `(location.href='https://studio.youtube.com/channel/${m[1]}/videos/upload',1)`);
     // Studio 列表加载很慢：等到出现行（最多 60 秒），否则会误读成 0 条（2026-11-12 第 37 期）
     for (let i = 0; i < 12; i++) { await sleep(5000); if (await evaluate(id, `document.querySelectorAll('ytcp-video-row').length`).catch(() => 0)) break; }
-    // 只取状态和日期，不要简介
-    return evaluate(id, `[...document.querySelectorAll('ytcp-video-row')].filter(r=>r.innerText.includes(${JSON.stringify(title)})).map(r=>{const t=r.innerText.replace(/\\s+/g,' ');const st=(t.match(/已安排|定时|首播|公开|不公开|私享|草稿|待处理/g)||[]).join('/');const d=(t.match(/\\d{4}年\\d+月\\d+日/)||[''])[0];const a=r.querySelector('a[href*="/video/"]');return (st||'状态未知')+(d?' '+d:'')+(a?' https://youtu.be/'+a.href.split('/video/')[1].split('/')[0]:'')})`);
+    // 只取状态和日期，不要简介；中英文状态统一归一化
+    const rawRows = await evaluate(id, `[...document.querySelectorAll('ytcp-video-row')].filter(r=>r.innerText.includes(${JSON.stringify(title)})).map(r=>({text:r.innerText,vis:((r.querySelector('.tablecell-visibility')||{}).innerText||''),date:((r.querySelector('.tablecell-date')||{}).innerText||''),href:((r.querySelector('a[href*="/video/"]')||{}).href||'')}))`);
+    return rawRows.map((row) => parseYtRow(row, title));
   }, { wait: 9000 });
 }
 
-// YouTube：上传对话框还开着、定时回读一致时，点一次「预定」
+// YouTube：上传对话框还开着、定时回读一致时，点一次「预定 / Schedule」或「发布 / Publish」
 export async function ytSubmit(tabId, title, scheduleIso) {
   const D = `document.querySelector('ytcp-uploads-dialog')`;
   if (!await evaluate(tabId, `!!${D}`).catch(() => false)) {
@@ -87,13 +184,15 @@ export async function ytSubmit(tabId, title, scheduleIso) {
   if (scheduleIso) {
     const d = new Date(Date.parse(scheduleIso) + 8 * 3600e3), p = (n) => String(n).padStart(2, '0');
     const want = `${d.getUTCFullYear()}年${d.getUTCMonth() + 1}月${d.getUTCDate()}日 ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
-    const got = await evaluate(tabId, `(()=>{const a=document.querySelector('#datepicker-trigger');const i=document.querySelector('ytcp-visibility-scheduler input, ytcp-datetime-picker input');return (a?a.innerText.trim():'')+' '+(i?i.value:'')})()`);
-    if (got !== want) return { ok: false, reason: `YouTube 定时不对：页面是「${got.trim() || '没设'}」，应该是 ${want}` };
+    const got = await evaluate(tabId, `(()=>{const a=document.querySelector('#datepicker-trigger');const i=document.querySelector('ytcp-visibility-scheduler input, ytcp-datetime-picker input');return {date:a?a.innerText.trim():'',time:i?i.value.trim():''}})()`);
+    const gotStr = `${got?.date || ''} ${got?.time || ''}`.trim();
+    if (!ytScheduleMatches(got?.date, got?.time, scheduleIso)) return { ok: false, reason: `YouTube 定时不对：页面是「${gotStr || '没设'}」，应该是 ${want}` };
   }
-  const btn = await evaluate(tabId, `(()=>{const b=${D}.querySelector('#done-button');return b?b.innerText.trim()+'|'+(b.hasAttribute('disabled')||b.getAttribute('aria-disabled')==='true'):''})()`);
-  const want = scheduleIso ? '预定' : '发布';
-  if (btn !== `${want}|false`) {
-    // 第 48 期：按钮是「保存」但视频其实已经公开了。先看 Studio 列表，确实已公开 / 已定时就记下来，不算失败
+  const btnInfo = await evaluate(tabId, `(()=>{const b=${D}.querySelector('#done-button');return b?{label:b.innerText.trim(),disabled:b.hasAttribute('disabled')||b.getAttribute('aria-disabled')==='true'}:null})()`);
+  const btn = btnInfo ? `${btnInfo.label}|${btnInfo.disabled}` : '';
+  const want = scheduleIso ? '预定 / Schedule' : '发布 / Publish';
+  if (!btnInfo || !ytDoneButtonReady(btnInfo.label, btnInfo.disabled, scheduleIso)) {
+    // 第 48 期：按钮是「保存 / Save」但视频其实已经公开了。先看 Studio 列表，确实已公开 / 已定时就记下来，不算失败
     const rows = await ytRows(title).catch(() => null);
     if (rows && rows.length === 1 && /已安排|定时|首播|公开/.test(rows[0]) && !/草稿|待处理|不公开|私享/.test(rows[0])) return { ok: true, state: /已安排|定时|首播/.test(rows[0]) && scheduleIso ? 'scheduled' : 'published', detail: `${rows[0].replace(/ https:\S+/, '')}（提交按钮是「${btn}」，Studio 列表核对）`, url: (rows[0].match(/https:\S+/) || [])[0] };
     return { ok: false, reason: `YouTube 提交按钮状态是「${btn}」，不是可点的「${want}」，没点；Studio 里是「${rows ? rows.join(' / ') : '没读到'}」` };

@@ -36,6 +36,14 @@ export async function withTab(url, fn, { wait = 8000 } = {}) {
   await load(); const t = await chrome.tabs.create({ url, active: false });
   try { await sleep(wait); return await fn(t.id); } finally { await chrome.tabs.remove(t.id).catch(() => {}); }
 }
+// 打开一个放在前台、不自动关闭的页面（评论直达这类「打开给人看」的场景），返回 tabId
+export async function openTab(url) {
+  if (mode === 'plugin') throw new Error('插件方式暂不支持评论直达，请用专用 Chrome（driver: direct）');
+  await load(); const t = await chrome.tabs.create({ url, active: true }); raiseChrome(); return t.id;
+}
+export async function focusTab(tabId) { if (mode !== 'plugin') { await chrome.tabs.update(tabId, { active: true }).catch(() => {}); raiseChrome(); } }
+// 把专用 Chrome 的窗口带到最前面（不等它，osascript 要两三百毫秒）
+export function raiseChrome() { load().then(l => l.shim.launchChrome({ foreground: true })).catch(() => {}); }
 export async function busy() { if (mode !== 'plugin') return false; const j = await bridge.panel('job', [], 30000); return !!(j && j.running); }
 
 // 商店里的插件版本还没有某个平台的适配器（比如新平台刚加、商店还在审核）：这几个平台先跳过并说明
@@ -78,7 +86,7 @@ export async function links(project, ids) {
 }
 // 登录不需要插件代码：只开专用 Chrome 和页面（第一次还没装插件时也能用）
 export async function openForLogin(urls) { const shim = await import('./chrome-shim.mjs'); await shim.launchChrome({ foreground: true }); for (const u of urls) await shim.chrome.tabs.create({ url: u, active: true }); }
-export async function close() { if (lib) lib.shim.closeConnection(); }
+export async function close() { if (lib) await lib.shim.closeConnection(); }
 // 页面截图（存档用），返回 JPEG Buffer
 export async function screenshot(tabId) {
   const params = { format: 'jpeg', quality: 70 };

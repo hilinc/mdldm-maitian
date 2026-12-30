@@ -24,7 +24,12 @@ const owner = (id) => { const c = owners.get(id); if (!c) throw new Error(`No ta
 export const withBrowser = (options, fn) => context.run(connection(options), fn);
 export const launchChrome = (options) => current().launchChrome(options);
 export const adoptTargets = (re) => current().adoptTargets(re);
-export function closeConnection() { for (const c of connections.values()) c.closeConnection(); connections.clear(); }
+export function closeConnection(timeoutMs = 3000) {
+  const list = [...connections.values()];
+  connections.clear();
+  const pending = list.map(c => c.closeConnection(timeoutMs)).filter(Boolean);
+  return pending.length ? Promise.all(pending).then(() => {}) : Promise.resolve();
+}
 
 const FOREGROUND = ['run', 'submit'].includes(process.argv[2]);
 export const chrome = {
@@ -35,7 +40,7 @@ export const chrome = {
     get: (id) => owner(id).chrome.tabs.get(id),
     query: async () => [],
     update: (id, options) => owner(id).chrome.tabs.update(id, options),
-    remove: async (ids) => { for (const id of [].concat(ids)) if (owners.has(id)) await owner(id).chrome.tabs.remove(id); },
+    remove: (ids) => Promise.all([].concat(ids).filter(id => owners.has(id)).map(id => owner(id).chrome.tabs.remove(id))).then(() => {}),
   },
   debugger: {
     onDetach: { addListener() {} },
@@ -51,6 +56,7 @@ let ws = null, seq = 0;
 const waiting = new Map();            // id -> {resolve, reject}
 const tabs = new Map();               // tabId -> {targetId, sessionId}
 const byTarget = new Map();           // targetId -> tabId
+const pendingRemoves = new Set();     // 尚未发完 Target.closeTarget 的关闭请求
 
 const version = () => fetch(`http://127.0.0.1:${PORT}/json/version`, { signal: AbortSignal.timeout(2000), redirect: 'error' }).then(r => {
   if (!r.ok) throw new Error('专用 Chrome 的调试端口不可用');
@@ -136,9 +142,14 @@ const chrome = {
     },
     async query() { return []; },
     async update(id, { active } = {}) { await connect(); if (active) await raw('Target.activateTarget', { targetId: tabOf(id).targetId }); return { id }; },
-    async remove(ids) {
-      await connect();
-      for (const id of [].concat(ids)) { const t = tabs.get(id); if (!t) continue; await session(id).catch(() => {}); await raw('Target.closeTarget', { targetId: t.targetId }).catch(() => {}); tabs.delete(id); byTarget.delete(t.targetId); owners.delete(id); }
+    remove(ids) {
+      const p = (async () => {
+        await connect();
+        for (const id of [].concat(ids)) { const t = tabs.get(id); if (!t) continue; await session(id).catch(() => {}); await raw('Target.closeTarget', { targetId: t.targetId }).catch(() => {}); tabs.delete(id); byTarget.delete(t.targetId); owners.delete(id); }
+      })();
+      pendingRemoves.add(p);
+      p.finally(() => pendingRemoves.delete(p));
+      return p;
     },
   },
   debugger: {
@@ -163,10 +174,24 @@ async function adoptTargets(re) {
     return id;
   });
 }
-function closeConnection() {
+function teardown() {
   if (ws) { ws.onclose = null; ws.close(); ws = null; }
   for (const w of waiting.values()) { clearTimeout(w.timer); w.reject(new Error('专用 Chrome 连接已关闭')); } waiting.clear();
   for (const id of tabs.keys()) owners.delete(id); tabs.clear(); byTarget.clear();
+}
+function closeConnection(timeoutMs = 3000) {
+  if (!pendingRemoves.size) { teardown(); return; }
+  const deadline = Date.now() + timeoutMs;
+  return (async () => {
+    while (pendingRemoves.size) {
+      const left = deadline - Date.now();
+      if (left <= 0) break;
+      let timer;
+      const limit = new Promise(r => { timer = setTimeout(r, left); timer.unref?.(); });
+      await Promise.race([Promise.allSettled([...pendingRemoves]), limit]);
+      clearTimeout(timer);
+    }
+  })().finally(teardown);
 }
 const api = { chrome, launchChrome, adoptTargets, closeConnection };
 return api;
